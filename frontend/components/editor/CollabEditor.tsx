@@ -3,126 +3,363 @@
 import { useEffect, useRef, useState } from 'react';
 import { EditorState } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+} from '@codemirror/commands';
+import { syntaxHighlighting, defaultHighlightStyle } from '@codemirror/language';
 import { yCollab } from 'y-codemirror.next';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
+import { Loader2, AlertCircle, Code2, FileText } from 'lucide-react';
+
 import { SocketYjsProvider } from '../../lib/socket/yjsProvider';
 
 interface CollabEditorProps {
   documentId: string;
   docType: 'text' | 'code';
   language?: string | null;
-  // Exposes the live CodeMirror EditorView once created, so a parent
-  // component (the comments sidebar) can read the CURRENT selection when
-  // the user clicks "add comment" — rather than the editor needing to
-  // know anything about comments itself. Keeps the editor a reusable,
-  // comments-agnostic component.
   onReady?: (view: EditorView) => void;
 }
 
-/**
- * One editor component for BOTH document types — the whole point of the
- * "everything on Y.Text" decision. A code document and a plain-text
- * document differ only in which language extension CodeMirror loads for
- * syntax highlighting; the collaboration wiring underneath (yCollab bound
- * to the SAME shared type name, 'content', that the backend's blame and
- * comment-anchor services already expect) is identical either way.
- */
-function languageExtension(docType: 'text' | 'code', language?: string | null) {
+function languageExtension(
+  docType: 'text' | 'code',
+  language?: string | null
+) {
   if (docType !== 'code') return [];
 
   switch (language) {
     case 'python':
       return [python()];
+
     case 'javascript':
     case 'typescript':
     default:
-      return [javascript({ typescript: language === 'typescript' })];
+      return [
+        javascript({
+          typescript: language === 'typescript',
+        }),
+      ];
   }
 }
 
-export function CollabEditor({ documentId, docType, language, onReady }: CollabEditorProps) {
+// Editorial theme for plain-text documents
+const textEditorTheme = EditorView.theme(
+  {
+    '&': {
+      minHeight: '65vh',
+      backgroundColor: 'transparent',
+      color: '#25211e',
+      fontSize: '19px',
+    },
+
+    '&.cm-focused': {
+      outline: 'none',
+    },
+
+    '.cm-scroller': {
+      fontFamily: 'Georgia, "Times New Roman", serif',
+      lineHeight: '1.85',
+      overflow: 'auto',
+    },
+
+    '.cm-content': {
+      padding: '12px 0 60px',
+      caretColor: '#b94e35',
+      minHeight: '65vh',
+    },
+
+    '.cm-line': {
+      padding: '0',
+    },
+
+    '.cm-gutters': {
+      display: 'none',
+    },
+
+    '.cm-cursor': {
+      borderLeftColor: '#b94e35',
+      borderLeftWidth: '2px',
+    },
+
+    '.cm-activeLine': {
+      backgroundColor: 'transparent',
+    },
+
+    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': {
+      backgroundColor: '#efd2c3',
+    },
+
+    '.cm-ySelectionInfo': {
+      fontFamily: 'Arial, sans-serif',
+      fontSize: '11px',
+      borderRadius: '4px',
+      padding: '3px 6px',
+    },
+  },
+  { dark: false }
+);
+
+// Dedicated theme for code documents
+const codeEditorTheme = EditorView.theme(
+  {
+    '&': {
+      minHeight: '65vh',
+      backgroundColor: '#fdfcf9',
+      color: '#25211e',
+      fontSize: '14px',
+    },
+
+    '&.cm-focused': {
+      outline: 'none',
+    },
+
+    '.cm-scroller': {
+      fontFamily: 'var(--font-geist-mono), Consolas, monospace',
+      lineHeight: '1.8',
+      overflow: 'auto',
+    },
+
+    '.cm-content': {
+      padding: '20px 0',
+      caretColor: '#b94e35',
+      minHeight: '65vh',
+    },
+
+    '.cm-line': {
+      padding: '0 16px',
+    },
+
+    '.cm-gutters': {
+      backgroundColor: '#fdfcf9',
+      color: '#a39b91',
+      border: 'none',
+      borderRight: '1px solid #e5dfd6',
+      paddingRight: '8px',
+    },
+
+    '.cm-lineNumbers .cm-gutterElement': {
+      padding: '0 10px',
+      minWidth: '42px',
+    },
+
+    '.cm-activeLine': {
+      backgroundColor: '#f4f0e9',
+    },
+
+    '.cm-activeLineGutter': {
+      backgroundColor: '#f4f0e9',
+      color: '#b94e35',
+    },
+
+    '.cm-cursor': {
+      borderLeftColor: '#b94e35',
+      borderLeftWidth: '2px',
+    },
+
+    '&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection': {
+      backgroundColor: '#efd2c3',
+    },
+
+    '.cm-ySelectionInfo': {
+      fontFamily: 'Arial, sans-serif',
+      fontSize: '11px',
+      borderRadius: '4px',
+      padding: '3px 6px',
+    },
+  },
+  { dark: false }
+);
+
+export function CollabEditor({
+  documentId,
+  docType,
+  language,
+  onReady,
+}: CollabEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const providerRef = useRef<SocketYjsProvider | null>(null);
+
   const [isConnecting, setIsConnecting] = useState(true);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+
+  const isCode = docType === 'code';
 
   useEffect(() => {
     if (!containerRef.current) return;
 
-    const provider = new SocketYjsProvider(documentId);
-    providerRef.current = provider;
+    setIsConnecting(true);
+    setConnectionError(null);
 
-    // 'content' matches the field name the backend's blame.service.ts
-    // and anchor.service.ts already default to (doc.getText('content'))
-    // — this is what makes blame and comment-anchoring actually resolve
-    // against the SAME text the editor renders, rather than an unrelated
-    // empty Y.Text under a different name.
-    const ytext = provider.doc.getText('content');
+    let provider: SocketYjsProvider | undefined;
+    let view: EditorView | undefined;
+    let disposed = false;
 
-    const state = EditorState.create({
-      doc: ytext.toString(),
-      extensions: [
-        lineNumbers(),
-        history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
-        ...languageExtension(docType, language),
-        // yCollab wires CodeMirror's own edits into the Y.Text (so typing
-        // produces Yjs updates) AND renders remote collaborators' cursors
-        // from the shared Awareness instance — this is the actual
-        // "multiple people editing the same doc" moment.
-        yCollab(ytext, provider.awareness),
-        EditorView.theme({
-          '&': {
-            height: '70vh',
-            fontSize: '14px',
-            backgroundColor: '#ffffff',
-            color: '#1e293b',
-          },
-          '.cm-content': {
-            color: '#1e293b',
-            caretColor: '#4f46e5',
-          },
-          '.cm-scroller': { overflow: 'auto' },
-          '.cm-gutters': {
-            backgroundColor: '#ffffff',
-            color: '#94a3b8',
-            border: 'none',
-            borderRight: '1px solid #e2e8f0',
-          },
-          '.cm-activeLine': { backgroundColor: '#f8fafc' },
-          '.cm-activeLineGutter': { backgroundColor: '#f8fafc' },
-          '.cm-cursor': { borderLeftColor: '#4f46e5' },
-        }, { dark: false }),
-      ],
-    });
+    try {
+      provider = new SocketYjsProvider(documentId);
+      providerRef.current = provider;
 
-    const view = new EditorView({ state, parent: containerRef.current });
-    onReady?.(view);
+      const ytext = provider.doc.getText('content');
 
-    provider.onceSynced(() => setIsConnecting(false));
+      const state = EditorState.create({
+        doc: ytext.toString(),
+
+        extensions: [
+          history(),
+
+          keymap.of([
+            ...defaultKeymap,
+            ...historyKeymap,
+          ]),
+
+          // Preserve the existing collaboration architecture
+          yCollab(ytext, provider.awareness),
+
+          // Different extensions for text and code
+          ...(isCode
+            ? [
+                lineNumbers(),
+                ...languageExtension(docType, language),
+                syntaxHighlighting(defaultHighlightStyle),
+                codeEditorTheme,
+              ]
+            : [
+                EditorView.lineWrapping,
+                textEditorTheme,
+              ]),
+        ],
+      });
+
+      view = new EditorView({
+        state,
+        parent: containerRef.current,
+      });
+
+      onReady?.(view);
+
+      provider.onceSynced(() => {
+        if (!disposed) {
+          setIsConnecting(false);
+        }
+      });
+    } catch (error) {
+      view?.destroy();
+      provider?.destroy();
+
+      view = undefined;
+      provider = undefined;
+      providerRef.current = null;
+
+      setIsConnecting(false);
+
+      setConnectionError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to initialize the editor'
+      );
+    }
 
     return () => {
-      view.destroy();
-      provider.destroy();
+      disposed = true;
+
+      view?.destroy();
+      provider?.destroy();
+
+      providerRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [documentId]);
+  }, [documentId, docType, language, isCode, onReady]);
 
   return (
-    <div>
-      {isConnecting && (
-        <div className="border-b border-slate-100 bg-slate-50 px-4 py-2 text-xs font-medium text-slate-400">
-          Connecting…
+    <div className="w-full min-w-0">
+
+      {/* Editor information bar */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+
+        <div className="flex items-center gap-2 text-xs text-muted">
+          {isCode ? (
+            <Code2 size={15} strokeWidth={1.6} />
+          ) : (
+            <FileText size={15} strokeWidth={1.6} />
+          )}
+
+          <span>
+            {isCode
+              ? language || 'Code editor'
+              : 'Writing canvas'}
+          </span>
         </div>
-      )}
+
+        {/* Connection indicator */}
+        {isConnecting ? (
+          <div
+            role="status"
+            className="flex items-center gap-2 text-xs text-muted"
+          >
+            <Loader2
+              size={13}
+              className="animate-spin"
+            />
+
+            Connecting…
+          </div>
+        ) : connectionError ? (
+          <div className="flex items-center gap-2 text-xs text-rose-600">
+            <AlertCircle size={13} />
+            Connection error
+          </div>
+        ) : (
+          <div
+            role="status"
+            className="flex items-center gap-2 text-xs text-muted"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-600" />
+
+            Document synced
+          </div>
+        )}
+      </div>
+
+      {/* Error message */}
       {connectionError && (
-        <div className="border-b border-rose-100 bg-rose-50 px-4 py-2 text-xs text-rose-600">
+        <div
+          role="alert"
+          className="mb-4 flex items-start gap-2 rounded-md border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700"
+        >
+          <AlertCircle
+            size={16}
+            className="mt-0.5 shrink-0"
+          />
+
           {connectionError}
         </div>
       )}
-      <div ref={containerRef} />
+
+      {/* Editor canvas */}
+      <div
+        className={
+          isCode
+            ? 'overflow-hidden rounded-lg border border-border'
+            : 'w-full'
+        }
+      >
+        {isCode && (
+          <div className="flex items-center justify-between border-b border-border bg-[#f4f0e9] px-4 py-3">
+
+            <div className="flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-[#d28c7d]" />
+              <span className="h-2 w-2 rounded-full bg-[#d6b778]" />
+              <span className="h-2 w-2 rounded-full bg-[#91ac8c]" />
+            </div>
+
+            <span className="font-mono text-[11px] text-muted">
+              {language || 'Plain code'}
+            </span>
+          </div>
+        )}
+
+        <div ref={containerRef} />
+      </div>
     </div>
   );
 }
